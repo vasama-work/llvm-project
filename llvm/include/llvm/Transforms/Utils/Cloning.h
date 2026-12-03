@@ -72,6 +72,18 @@ std::unique_ptr<Module>
 CloneModule(const Module &M, ValueToValueMapTy &VMap,
             function_ref<CloneAction(const GlobalValue *)> Action);
 
+/// Like the version above with an `Action`, but only considers the global
+/// values in \p Globals, along with the action to apply to each of them: the
+/// other global values of \p M are omitted, without being visited. So the cost
+/// depends on \p Globals and on what is cloned, not on the size of \p M.
+///
+/// For each kind of global value (global variables, functions, aliases and
+/// ifuncs), \p Globals must list them in the order they have in \p M, so that
+/// the result is the same as with the version above.
+std::unique_ptr<Module> CloneModuleSubset(
+    const Module &M, ValueToValueMapTy &VMap,
+    ArrayRef<std::pair<const GlobalValue *, CloneAction>> Globals);
+
 /// This struct can be used to capture information about code
 /// being cloned, while it is being cloned.
 struct ClonedCodeInfo {

@@ -11,6 +11,10 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/iterator.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Transforms/Utils/Cloning.h"
@@ -55,9 +59,17 @@ std::unique_ptr<Module> llvm::CloneModule(
   });
 }
 
-std::unique_ptr<Module>
-llvm::CloneModule(const Module &M, ValueToValueMapTy &VMap,
-                  function_ref<CloneAction(const GlobalValue *)> Action) {
+/// The implementation of CloneModule. It considers only the global values in
+/// GlobalVariables, Functions, Aliases and IFuncs (ranges of references, each
+/// in the order of M), and asks GetAction what to do with each of them. The
+/// other global values of M are omitted.
+template <typename GlobalVariablesT, typename FunctionsT, typename AliasesT,
+          typename IFuncsT, typename GetActionT>
+static std::unique_ptr<Module>
+cloneModuleImpl(const Module &M, ValueToValueMapTy &VMap,
+                const GlobalVariablesT &GlobalVariables,
+                const FunctionsT &Functions, const AliasesT &Aliases,
+                const IFuncsT &IFuncs, GetActionT GetAction) {
   // First off, we need to create the new module.
   std::unique_ptr<Module> New =
       std::make_unique<Module>(M.getModuleIdentifier(), M.getContext());
@@ -71,8 +83,8 @@ llvm::CloneModule(const Module &M, ValueToValueMapTy &VMap,
   // new module.  Here we add them to the VMap and to the new Module.  We
   // don't worry about attributes or initializers, they will come later.
   //
-  for (const GlobalVariable &I : M.globals()) {
-    Actions[&I] = Action(&I);
+  for (const GlobalVariable &I : GlobalVariables) {
+    Actions[&I] = GetAction(&I);
     if (Actions[&I] == CloneAction::Omit)
       continue;
 
@@ -85,8 +97,8 @@ llvm::CloneModule(const Module &M, ValueToValueMapTy &VMap,
   }
 
   // Loop over the functions in the module, making external functions as before
-  for (const Function &I : M) {
-    Actions[&I] = Action(&I);
+  for (const Function &I : Functions) {
+    Actions[&I] = GetAction(&I);
     if (Actions[&I] == CloneAction::Omit)
       continue;
 
@@ -98,8 +110,8 @@ llvm::CloneModule(const Module &M, ValueToValueMapTy &VMap,
   }
 
   // Loop over the aliases in the module
-  for (const GlobalAlias &I : M.aliases()) {
-    Actions[&I] = Action(&I);
+  for (const GlobalAlias &I : Aliases) {
+    Actions[&I] = GetAction(&I);
     if (Actions[&I] == CloneAction::Omit)
       continue;
 
@@ -131,8 +143,8 @@ llvm::CloneModule(const Module &M, ValueToValueMapTy &VMap,
     VMap[&I] = GA;
   }
 
-  for (const GlobalIFunc &I : M.ifuncs()) {
-    Actions[&I] = Action(&I);
+  for (const GlobalIFunc &I : IFuncs) {
+    Actions[&I] = GetAction(&I);
     if (Actions[&I] == CloneAction::Omit)
       continue;
 
@@ -148,7 +160,7 @@ llvm::CloneModule(const Module &M, ValueToValueMapTy &VMap,
   // have been created, loop through and copy the global variable referrers
   // over...  We also set the attributes on the global now.
   //
-  for (const GlobalVariable &G : M.globals()) {
+  for (const GlobalVariable &G : GlobalVariables) {
     if (Actions[&G] == CloneAction::Omit)
       continue;
 
@@ -175,7 +187,7 @@ llvm::CloneModule(const Module &M, ValueToValueMapTy &VMap,
 
   // Similarly, copy over function bodies now...
   //
-  for (const Function &I : M) {
+  for (const Function &I : Functions) {
     if (Actions[&I] == CloneAction::Omit)
       continue;
 
@@ -216,7 +228,7 @@ llvm::CloneModule(const Module &M, ValueToValueMapTy &VMap,
   }
 
   // And aliases
-  for (const GlobalAlias &I : M.aliases()) {
+  for (const GlobalAlias &I : Aliases) {
     // We already dealt with undefined aliases above.
     if (Actions[&I] != CloneAction::Clone)
       continue;
@@ -226,7 +238,7 @@ llvm::CloneModule(const Module &M, ValueToValueMapTy &VMap,
       GA->setAliasee(MapValue(C, VMap));
   }
 
-  for (const GlobalIFunc &I : M.ifuncs()) {
+  for (const GlobalIFunc &I : IFuncs) {
     if (Actions[&I] == CloneAction::Omit)
       continue;
 
@@ -243,6 +255,43 @@ llvm::CloneModule(const Module &M, ValueToValueMapTy &VMap,
   }
 
   return New;
+}
+
+std::unique_ptr<Module>
+llvm::CloneModule(const Module &M, ValueToValueMapTy &VMap,
+                  function_ref<CloneAction(const GlobalValue *)> Action) {
+  return cloneModuleImpl(M, VMap, M.globals(), M.functions(), M.aliases(),
+                         M.ifuncs(), Action);
+}
+
+std::unique_ptr<Module> llvm::CloneModuleSubset(
+    const Module &M, ValueToValueMapTy &VMap,
+    ArrayRef<std::pair<const GlobalValue *, CloneAction>> Globals) {
+  SmallVector<const GlobalVariable *, 16> GlobalVariables;
+  SmallVector<const Function *, 16> Functions;
+  SmallVector<const GlobalAlias *, 0> Aliases;
+  SmallVector<const GlobalIFunc *, 0> IFuncs;
+  DenseMap<const GlobalValue *, CloneAction> Actions;
+  for (const auto &[GV, Action] : Globals) {
+    assert(GV->getParent() == &M && "Global value from another module");
+    bool New = Actions.insert({GV, Action}).second;
+    (void)New;
+    assert(New && "Duplicate global value");
+    if (auto *V = dyn_cast<GlobalVariable>(GV))
+      GlobalVariables.push_back(V);
+    else if (auto *F = dyn_cast<Function>(GV))
+      Functions.push_back(F);
+    else if (auto *A = dyn_cast<GlobalAlias>(GV))
+      Aliases.push_back(A);
+    else
+      IFuncs.push_back(cast<GlobalIFunc>(GV));
+  }
+
+  return cloneModuleImpl(
+      M, VMap, make_pointee_range(GlobalVariables),
+      make_pointee_range(Functions), make_pointee_range(Aliases),
+      make_pointee_range(IFuncs),
+      [&Actions](const GlobalValue *GV) { return Actions.lookup(GV); });
 }
 
 extern "C" {
