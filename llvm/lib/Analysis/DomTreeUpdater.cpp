@@ -23,6 +23,39 @@
 
 namespace llvm {
 
+/// Whether To is a successor of From.
+///
+/// Equivalent to is_contained(successors(From), To), but it also scans the
+/// users of To, in lockstep with the successors, and stops as soon as either
+/// scan finds the edge or is exhausted. To is a successor of From's terminator iff the
+/// terminator is a user of To (the block operands of a terminator are its
+/// successors), so the result is the same. The cost is about twice the length
+/// of the shorter list, instead of the number of successors of From, which is
+/// large for a switch with many cases: checking many updates against such a
+/// switch was quadratic (e.g., in MergeBasicBlockIntoOnlyPred).
+static bool hasEdge(const BasicBlock *From, const BasicBlock *To) {
+  const Instruction *Terminator = From->getTerminator();
+  if (Terminator == nullptr)
+    return false;
+
+  auto Successors = successors(Terminator);
+  auto SuccessorIt = Successors.begin(), SuccessorEnd = Successors.end();
+  auto UserIt = To->user_begin(), UserEnd = To->user_end();
+  while (true) {
+    if (SuccessorIt == SuccessorEnd)
+      return false;
+    if (*SuccessorIt == To)
+      return true;
+    ++SuccessorIt;
+
+    if (UserIt == UserEnd)
+      return false;
+    if (*UserIt == Terminator)
+      return true;
+    ++UserIt;
+  }
+}
+
 bool DomTreeUpdater::isUpdateValid(
     const DominatorTree::UpdateType Update) const {
   const auto *From = Update.getFrom();
@@ -33,7 +66,7 @@ bool DomTreeUpdater::isUpdateValid(
   // Since isUpdateValid() must be called *after* the Terminator of From is
   // altered we can determine if the update is unnecessary for batch updates
   // or invalid for a single update.
-  const bool HasEdge = llvm::is_contained(successors(From), To);
+  const bool HasEdge = hasEdge(From, To);
 
   // If the IR does not match the update,
   // 1. In batch updates, this update is unnecessary.
